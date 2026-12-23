@@ -1,0 +1,162 @@
+name: Render phim De ba xem
+
+on:
+  workflow_dispatch:
+    inputs:
+      so_may:
+        description: "So may chay song song (1-20)"
+        required: false
+        default: "20"
+      crf:
+        description: "Do net (so nho = net hon, file lon hon). Mac dinh 18"
+        required: false
+        default: "18"
+
+permissions:
+  contents: read
+
+jobs:
+  chia:
+    name: Kiem tra va chia doan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.chia.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Giai nen va kiem tra du file
+        run: |
+          set -euo pipefail
+          test -f project.zip || { echo "::error::Khong thay project.zip o thu muc goc cua repo"; exit 1; }
+          unzip -q -o project.zip -d p
+          for f in render.py phim.json vo.json audio/mix.m4a studio/index.html studio/studio.js studio/rig.js studio/sets.js studio/inserts.js studio/util.js story/story.js story/s1.js story/s2.js story/s3.js story/s4.js story/sets.js story/sets_b.js story/cast.js story/props.js story/hand.js story/kit.js vendor/three/three.module.js vendor/three/three.core.js vendor/three/geometries/RoundedBoxGeometry.js vendor/fonts/baloo-2-vietnamese-800-normal.woff2 vendor/fonts/patrick-hand-vietnamese-400-normal.woff2; do
+            test -s "p/$f" || { echo "::error::project.zip thieu file $f"; exit 1; }
+          done
+          echo "Du file."
+      - name: Chia khung cho cac may
+        id: chia
+        env:
+          SO_MAY: ${{ github.event.inputs.so_may }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          total = json.load(open('p/phim.json'))['frames']
+          try: n = int(os.environ.get('SO_MAY') or 20)
+          except ValueError: n = 20
+          n = max(1, min(20, n))
+          cut = [total * i // n for i in range(n + 1)]
+          m = {'include': [{'id': f'{i:02d}', 'a': cut[i], 'b': cut[i + 1]} for i in range(n)]}
+          assert sum(x['b'] - x['a'] for x in m['include']) == total
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f: f.write('matrix=' + json.dumps(m) + '\n')
+          print(f'{total} khung, {n} may, moi may khoang {total // n} khung')
+          PY
+
+  render:
+    name: Doan ${{ matrix.id }} (khung ${{ matrix.a }}-${{ matrix.b }})
+    needs: chia
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.chia.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Cai thu vien
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libegl1 libegl-mesa0 libgl1 libglx-mesa0 libgl1-mesa-dri libgbm1 > /dev/null
+          pip install -q numpy==2.2.6 moderngl==5.12.0 pillow==11.3.0 playwright==1.63.0
+          if command -v google-chrome > /dev/null; then google-chrome --version; else python3 -m playwright install --with-deps chromium; fi
+          ffmpeg -version | head -1
+      - name: Render doan
+        env:
+          A: ${{ matrix.a }}
+          B: ${{ matrix.b }}
+          ID: ${{ matrix.id }}
+          CRF: ${{ github.event.inputs.crf }}
+        run: |
+          set -uo pipefail
+          unzip -q -o project.zip -d p
+          mkdir -p doan
+          J=$(nproc); [ "$J" -gt 4 ] && J=4
+          ok=0
+          for lan in 1 2; do
+            echo "Lan $lan: khung $A den $B, $J tien trinh"
+            if python3 p/render.py frames "$A" "$B" --size 1920x1080 --crf "${CRF:-18}" --jobs "$J" --out "doan/seg_$ID.mp4"; then ok=1; break; fi
+            echo "::warning::Doan $ID loi o lan $lan"
+            sleep 5
+          done
+          [ "$ok" = 1 ] || { echo "::error::Doan $ID (khung $A-$B) render khong thanh cong"; exit 1; }
+          n=$(ffprobe -v error -select_streams v:0 -count_packets -show_entries stream=nb_read_packets -of csv=p=0 "doan/seg_$ID.mp4" | tr -d ',')
+          [ "$n" = "$((B - A))" ] || { echo "::error::Doan $ID co $n khung, can $((B - A))"; exit 1; }
+          echo "Doan $ID dung $n khung"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: doan-${{ matrix.id }}
+          path: doan/seg_${{ matrix.id }}.mp4
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+  ghep:
+    name: Ghep phim va gan tieng
+    needs: [chia, render]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cai ffmpeg
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg > /dev/null
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: doan-*
+          path: doan
+          merge-multiple: true
+      - name: Ghep, gan tieng, dem khung
+        env:
+          MATRIX: ${{ needs.chia.outputs.matrix }}
+        run: |
+          set -euo pipefail
+          unzip -q -o project.zip -d p
+          mkdir -p ketqua
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+          def dem(f):
+              r = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-count_packets', '-show_entries', 'stream=nb_read_packets', '-of', 'csv=p=0', f], capture_output=True, text=True).stdout.strip().strip(',')
+              return int(r or 0)
+          def loi(s): print('::error::' + s); sys.exit(1)
+          phim = json.load(open('p/phim.json')); M = json.loads(os.environ['MATRIX'])['include']; ds = []
+          for x in M:
+              f = f"doan/seg_{x['id']}.mp4"
+              if not os.path.exists(f): loi(f"Thieu doan {x['id']} (khung {x['a']}-{x['b']})")
+              if dem(f) != x['b'] - x['a']: loi(f"Doan {x['id']} co {dem(f)} khung, can {x['b'] - x['a']}")
+              ds.append(f)
+          open('list.txt', 'w').write(''.join(f"file '{f}'\n" for f in ds))
+          subprocess.run(['ffmpeg', '-y', '-v', 'error', '-f', 'concat', '-safe', '0', '-i', 'list.txt', '-c', 'copy', 'hinh.mp4'], check=True)
+          if dem('hinh.mp4') != phim['frames']: loi(f"Sau khi ghep co {dem('hinh.mp4')} khung, can {phim['frames']}")
+          out = f"ketqua/{phim['name']}.mp4"
+          subprocess.run(['ffmpeg', '-y', '-v', 'error', '-i', 'hinh.mp4', '-i', 'p/audio/mix.m4a', '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy', '-movflags', '+faststart', out], check=True)
+          n = dem(out)
+          if n != phim['frames']: loi(f"File cuoi co {n} khung, can {phim['frames']}")
+          i = json.loads(subprocess.run(['ffprobe', '-v', 'error', '-show_streams', '-show_format', '-of', 'json', out], capture_output=True, text=True).stdout)
+          v = next(s for s in i['streams'] if s['codec_type'] == 'video'); a = [s for s in i['streams'] if s['codec_type'] == 'audio']
+          if not a: loi('File cuoi khong co tieng')
+          if (v['width'], v['height'], v['r_frame_rate']) != (1920, 1080, '30/1'): loi(f"Sai thong so: {v['width']}x{v['height']} {v['r_frame_rate']}")
+          print(f"XONG: {out}, {n} khung, {float(i['format']['duration']):.2f} giay, {int(i['format']['size']) / 1e6:.0f} MB")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: phim-hoan-chinh
+          path: ketqua/*.mp4
+          if-no-files-found: warn
+          retention-days: 14
+          compression-level: 0
